@@ -1,0 +1,13 @@
+venv/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.ipynb_checkpoints/
+sample_indexes/
+*.zip
+*.pkl
+*.bin
+.env
+*.json.bak
+!queries_train.json

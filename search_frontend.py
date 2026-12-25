@@ -47,8 +47,27 @@ INDEX_DIR = Path(os.environ.get(
 ))
 GCS_BUCKET = os.environ.get("IR_GCS_BUCKET") or None  # e.g. "assiment3-2027-final-indexes"
 
+_STORAGE_CLIENT = None
+
+
+def get_storage_client():
+    global _STORAGE_CLIENT
+    if _STORAGE_CLIENT is None:
+        from google.cloud import storage
+        _STORAGE_CLIENT = storage.Client()
+    return _STORAGE_CLIENT
+
 
 def load_stopwords() -> frozenset[str]:
+    if GCS_BUCKET:
+        try:
+            blob = get_storage_client().bucket(GCS_BUCKET).blob("english_stopwords.txt")
+            with blob.open("rt", encoding="utf-8") as f:
+                words = {line.strip().lower() for line in f if line.strip()}
+            return frozenset(words | CORPUS_STOPWORDS)
+        except Exception:
+            pass
+
     bucket_stopwords = INDEX_DIR / "english_stopwords.txt"
     if bucket_stopwords.exists():
         words = {
@@ -57,12 +76,12 @@ def load_stopwords() -> frozenset[str]:
             if line.strip()
         }
         return frozenset(words | CORPUS_STOPWORDS)
+
     try:
         from nltk.corpus import stopwords
         return frozenset(stopwords.words("english")) | CORPUS_STOPWORDS
     except Exception:
         return frozenset(FALLBACK_ENGLISH_STOPWORDS | CORPUS_STOPWORDS)
-
 
 ALL_STOPWORDS = load_stopwords()
 
@@ -86,8 +105,7 @@ def read_posting_smart(index: InvertedIndex, subdir: str, word: str):
 
 def load_pickle_smart(filename: str):
     if GCS_BUCKET:
-        from google.cloud import storage
-        blob = storage.Client().bucket(GCS_BUCKET).blob(filename)
+        blob = get_storage_client().bucket(GCS_BUCKET).blob(filename)
         with blob.open("rb") as f:
             return pickle.load(f)
     with open(INDEX_DIR / filename, "rb") as f:
@@ -191,13 +209,24 @@ def search_body():
     )
     return jsonify([(doc_id, id_to_title[doc_id]) for doc_id, _ in ranked_docs if doc_id in id_to_title])
 
+def _parse_wiki_ids(payload) -> list[int]:
+    if not isinstance(payload, list):
+        return []
+    parsed = []
+    for wiki_id in payload:
+        try:
+            parsed.append(int(wiki_id))
+        except (TypeError, ValueError):
+            parsed.append(-1)
+    return parsed
+
 
 @app.route("/search_title")
 def search_title():
     query = request.args.get("query", "")
     if not query:
         return jsonify([])
-    ranked_ids = binary_rank(query, lambda w: read_posting_smart(title_index, "title", w))
+    ranked_ids = binary_rank(query, lambda w: read_posting_smart(title_index, "title", w), k=100)
     return jsonify([(doc_id, id_to_title[doc_id]) for doc_id in ranked_ids if doc_id in id_to_title])
 
 
@@ -206,21 +235,25 @@ def search_anchor():
     query = request.args.get("query", "")
     if not query:
         return jsonify([])
-    ranked_ids = binary_rank(query, lambda w: read_posting_smart(anchor_index, "anchor", w))
+    ranked_ids = binary_rank(query, lambda w: read_posting_smart(anchor_index, "anchor", w), k=100)
     return jsonify([(doc_id, id_to_title[doc_id]) for doc_id in ranked_ids if doc_id in id_to_title])
 
 
 @app.route("/get_pagerank", methods=["POST"])
 def get_pagerank():
-    wiki_ids = request.get_json(silent=True) or []
+    wiki_ids = _parse_wiki_ids(request.get_json(silent=True) or [])
     return jsonify([float(pagerank.get(wiki_id, 0.0)) for wiki_id in wiki_ids])
 
 
 @app.route("/get_pageview", methods=["POST"])
 def get_pageview():
-    wiki_ids = request.get_json(silent=True) or []
+    wiki_ids = _parse_wiki_ids(request.get_json(silent=True) or [])
     return jsonify([int(pageviews.get(wiki_id, 0)) for wiki_id in wiki_ids])
 
 
+def run(host="0.0.0.0", port=8080, debug=False, use_reloader=False):
+    app.run(host=host, port=port, debug=debug, use_reloader=use_reloader)
+
+
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=8080, debug=False, use_reloader=False)
+    run()

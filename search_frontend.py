@@ -123,8 +123,14 @@ def read_index_smart(subdir: str, name: str) -> InvertedIndex:
         return InvertedIndex.read_index(subdir, name, bucket_name=GCS_BUCKET)
     return InvertedIndex.read_index(INDEX_DIR / subdir, name)
 
+LOCAL_INDEX_DIR = Path(os.environ.get("IR_LOCAL_INDEX_DIR", "/home/zinovy/indexes"))
 
 def read_posting_smart(index: InvertedIndex, subdir: str, word: str):
+    local_subdir = LOCAL_INDEX_DIR / subdir
+    locs = index.posting_locs.get(word)
+    if local_subdir.is_dir() and locs:
+        if all((local_subdir / f_name).is_file() for f_name, _ in locs):
+            return index.read_a_posting_list(local_subdir, word, bucket_name=None)
     if GCS_BUCKET:
         return index.read_a_posting_list(subdir, word, bucket_name=GCS_BUCKET)
     return index.read_a_posting_list(INDEX_DIR / subdir, word)

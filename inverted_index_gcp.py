@@ -81,9 +81,14 @@ class MultiFileReader:
             n_bytes -= n_read
         return b''.join(b)
   
+
     def close(self):
         for f in self._open_files.values():
-            f.close()
+            try:
+                f.close()
+            except OSError:
+                pass
+        self._open_files.clear()
 
     def __exit__(self, exc_type, exc_value, traceback):
         self.close()

@@ -1,10 +1,13 @@
 from collections import Counter
+from functools import lru_cache
 from heapq import nsmallest
 from math import log2, sqrt
 import os
 from pathlib import Path
 import pickle
 import re
+import threading
+import time
 
 from flask import Flask, jsonify, request
 from inverted_index_gcp import InvertedIndex
@@ -46,8 +49,14 @@ INDEX_DIR = Path(os.environ.get(
     str(Path(__file__).resolve().parent / "sample_indexes"),
 ))
 GCS_BUCKET = os.environ.get("IR_GCS_BUCKET") or None  # e.g. "assiment3-2027-final-indexes"
+LAZY_TITLES = os.environ.get("IR_LAZY_TITLES", "0") == "1"
 
 _STORAGE_CLIENT = None
+_ARTIFACT_LOCK = threading.Lock()
+_PAGERANK = None
+_PAGEVIEWS = None
+_TITLES_DICT = None
+_TITLES_LOADED = False
 
 
 def get_storage_client():
@@ -56,6 +65,23 @@ def get_storage_client():
         from google.cloud import storage
         _STORAGE_CLIENT = storage.Client()
     return _STORAGE_CLIENT
+
+
+def _rss_mib() -> float:
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024.0
+    except OSError:
+        pass
+    return -1.0
+
+
+def _log_mem(stage: str, t0: float):
+    rss = _rss_mib()
+    rss_str = f"{rss:.1f} MiB" if rss >= 0 else "n/a"
+    print(f"[startup] {stage}: elapsed={time.monotonic() - t0:.2f}s rss={rss_str}", flush=True)
 
 
 def load_stopwords() -> frozenset[str]:
@@ -83,6 +109,7 @@ def load_stopwords() -> frozenset[str]:
     except Exception:
         return frozenset(FALLBACK_ENGLISH_STOPWORDS | CORPUS_STOPWORDS)
 
+
 ALL_STOPWORDS = load_stopwords()
 
 
@@ -104,31 +131,99 @@ def read_posting_smart(index: InvertedIndex, subdir: str, word: str):
 
 
 def load_pickle_smart(filename: str):
+    t0 = time.monotonic()
     if GCS_BUCKET:
         blob = get_storage_client().bucket(GCS_BUCKET).blob(filename)
+        blob.reload()
+        size_mib = (blob.size or 0) / (1024.0 * 1024.0)
+        print(f"[startup] loading gs://{GCS_BUCKET}/{filename} ({size_mib:.1f} MiB)...", flush=True)
         with blob.open("rb") as f:
-            return pickle.load(f)
-    with open(INDEX_DIR / filename, "rb") as f:
-        return pickle.load(f)
+            obj = pickle.load(f)
+        _log_mem(f"loaded {filename}", t0)
+        return obj
+
+    path = INDEX_DIR / filename
+    size_mib = path.stat().st_size / (1024.0 * 1024.0)
+    print(f"[startup] loading {path} ({size_mib:.1f} MiB)...", flush=True)
+    with open(path, "rb") as f:
+        obj = pickle.load(f)
+    _log_mem(f"loaded {filename}", t0)
+    return obj
 
 
+t_boot = time.monotonic()
 title_index = read_index_smart("title", "index")
+_log_mem("title_index", t_boot)
 anchor_index = read_index_smart("anchor", "index")
+_log_mem("anchor_index", t_boot)
 body_index = read_index_smart("body", "index")
+_log_mem("body_index", t_boot)
 
 if GCS_BUCKET or (INDEX_DIR / "body_metadata.pkl").exists():
     metadata = load_pickle_smart("body_metadata.pkl")
-    id_to_title = load_pickle_smart("titles.pkl")
-    pagerank = load_pickle_smart("pagerank.pkl")
-    pageviews = load_pickle_smart("pageviews.pkl")
+    N = metadata["N"]
+    doc_norms = metadata["doc_norms"]
+    del metadata
+
+    if not LAZY_TITLES:
+        _TITLES_DICT = load_pickle_smart("titles.pkl")
+        _TITLES_LOADED = True
 else:
     metadata = load_pickle_smart("metadata.pkl")
-    id_to_title = metadata["id_to_title"]
-    pagerank = metadata.get("pagerank", {})
-    pageviews = metadata.get("pageviews", {})
+    N = metadata["N"]
+    doc_norms = metadata["doc_norms"]
+    _TITLES_DICT = metadata["id_to_title"]
+    _TITLES_LOADED = True
+    _PAGERANK = metadata.get("pagerank", {})
+    _PAGEVIEWS = metadata.get("pageviews", {})
+    del metadata
 
-N = metadata["N"]
-doc_norms = metadata["doc_norms"]
+
+@lru_cache(maxsize=200_000)
+def _fetch_title_cached(doc_id: int):
+    global _TITLES_DICT, _TITLES_LOADED
+    if _TITLES_LOADED and _TITLES_DICT is not None:
+        return _TITLES_DICT.get(doc_id)
+    with _ARTIFACT_LOCK:
+        if not _TITLES_LOADED:
+            _TITLES_DICT = load_pickle_smart("titles.pkl")
+            _TITLES_LOADED = True
+    return _TITLES_DICT.get(doc_id)
+
+
+def get_title(doc_id: int):
+    if _TITLES_LOADED and _TITLES_DICT is not None:
+        return _TITLES_DICT.get(doc_id)
+    return _fetch_title_cached(doc_id)
+
+
+def _titles_for_ids(doc_ids):
+    out = []
+    for doc_id in doc_ids:
+        title = get_title(doc_id)
+        if title is not None:
+            out.append((doc_id, title))
+    return out
+
+
+def _ensure_pagerank():
+    global _PAGERANK
+    if _PAGERANK is not None:
+        return _PAGERANK
+    with _ARTIFACT_LOCK:
+        if _PAGERANK is None:
+            _PAGERANK = load_pickle_smart("pagerank.pkl")
+    return _PAGERANK
+
+
+def _ensure_pageviews():
+    global _PAGEVIEWS
+    if _PAGEVIEWS is not None:
+        return _PAGEVIEWS
+    with _ARTIFACT_LOCK:
+        if _PAGEVIEWS is None:
+            _PAGEVIEWS = load_pickle_smart("pageviews.pkl")
+    return _PAGEVIEWS
 
 
 def binary_rank(query, read_posting_list, k=None):
@@ -195,7 +290,7 @@ def search():
     if not query:
         return jsonify([])
     ranked_ids = combined_rank(query)
-    return jsonify([(doc_id, id_to_title[doc_id]) for doc_id in ranked_ids if doc_id in id_to_title])
+    return jsonify(_titles_for_ids(ranked_ids))
 
 
 @app.route("/search_body")
@@ -207,7 +302,8 @@ def search_body():
         query, lambda w: read_posting_smart(body_index, "body", w),
         body_index.df, doc_norms, N,
     )
-    return jsonify([(doc_id, id_to_title[doc_id]) for doc_id, _ in ranked_docs if doc_id in id_to_title])
+    return jsonify(_titles_for_ids(doc_id for doc_id, _ in ranked_docs))
+
 
 def _parse_wiki_ids(payload) -> list[int]:
     if not isinstance(payload, list):
@@ -227,7 +323,7 @@ def search_title():
     if not query:
         return jsonify([])
     ranked_ids = binary_rank(query, lambda w: read_posting_smart(title_index, "title", w), k=100)
-    return jsonify([(doc_id, id_to_title[doc_id]) for doc_id in ranked_ids if doc_id in id_to_title])
+    return jsonify(_titles_for_ids(ranked_ids))
 
 
 @app.route("/search_anchor")
@@ -236,19 +332,21 @@ def search_anchor():
     if not query:
         return jsonify([])
     ranked_ids = binary_rank(query, lambda w: read_posting_smart(anchor_index, "anchor", w), k=100)
-    return jsonify([(doc_id, id_to_title[doc_id]) for doc_id in ranked_ids if doc_id in id_to_title])
+    return jsonify(_titles_for_ids(ranked_ids))
 
 
 @app.route("/get_pagerank", methods=["POST"])
 def get_pagerank():
     wiki_ids = _parse_wiki_ids(request.get_json(silent=True) or [])
-    return jsonify([float(pagerank.get(wiki_id, 0.0)) for wiki_id in wiki_ids])
+    pr = _ensure_pagerank()
+    return jsonify([float(pr.get(wiki_id, 0.0)) for wiki_id in wiki_ids])
 
 
 @app.route("/get_pageview", methods=["POST"])
 def get_pageview():
     wiki_ids = _parse_wiki_ids(request.get_json(silent=True) or [])
-    return jsonify([int(pageviews.get(wiki_id, 0)) for wiki_id in wiki_ids])
+    pv = _ensure_pageviews()
+    return jsonify([int(pv.get(wiki_id, 0)) for wiki_id in wiki_ids])
 
 
 def run(host="0.0.0.0", port=8080, debug=False, use_reloader=False):

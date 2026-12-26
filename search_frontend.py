@@ -16,6 +16,7 @@ RE_WORD = re.compile(r"""[\#\@\w](['\-]?\w){2,24}""", re.UNICODE)
 
 # Fallback English stopwords so startup never depends on downloading NLTK data
 FALLBACK_ENGLISH_STOPWORDS = {
+    "era", "century", "ancient", "modern", "early", "late", "world", "life", "time",
     "a", "about", "above", "after", "again", "against", "all", "am", "an", "and",
     "any", "are", "aren't", "as", "at", "be", "because", "been", "before", "being",
     "below", "between", "both", "but", "by", "can't", "cannot", "could", "couldn't",
@@ -48,8 +49,9 @@ INDEX_DIR = Path(os.environ.get(
     "IR_INDEX_DIR",
     str(Path(__file__).resolve().parent / "sample_indexes"),
 ))
-GCS_BUCKET = os.environ.get("IR_GCS_BUCKET") or None  # e.g. "assiment3-2027-final-indexes"
+GCS_BUCKET = os.environ.get("IR_GCS_BUCKET") or None
 LAZY_TITLES = os.environ.get("IR_LAZY_TITLES", "0") == "1"
+BODY_HIGH_DF_RATIO = float(os.environ.get("IR_BODY_HIGH_DF_RATIO", "0.35"))
 
 _STORAGE_CLIENT = None
 _ARTIFACT_LOCK = threading.Lock()
@@ -114,8 +116,9 @@ ALL_STOPWORDS = load_stopwords()
 
 
 def tokenize(text: str) -> list[str]:
-    tokens = [token.group() for token in RE_WORD.finditer(text.lower())]
-    return [token for token in tokens if token not in ALL_STOPWORDS]
+    raw_tokens = [token.group() for token in RE_WORD.finditer(text.lower())]
+    filtered = [token for token in raw_tokens if token not in ALL_STOPWORDS]
+    return filtered if filtered else raw_tokens
 
 
 def read_index_smart(subdir: str, name: str) -> InvertedIndex:
@@ -123,12 +126,36 @@ def read_index_smart(subdir: str, name: str) -> InvertedIndex:
         return InvertedIndex.read_index(subdir, name, bucket_name=GCS_BUCKET)
     return InvertedIndex.read_index(INDEX_DIR / subdir, name)
 
+
 LOCAL_INDEX_DIR = Path(os.environ.get("IR_LOCAL_INDEX_DIR", "/home/zinovy/indexes"))
+_LOCAL_SUBDIR_READY: dict[str, bool] = {}
+
+
+def _has_local_subdir(subdir: str) -> bool:
+    cached = _LOCAL_SUBDIR_READY.get(subdir)
+    if cached is not None:
+        return cached
+    ready = (LOCAL_INDEX_DIR / subdir).is_dir()
+    _LOCAL_SUBDIR_READY[subdir] = ready
+    return ready
+
+
+def _log_local_shard_status(name: str, subdir: str, index: InvertedIndex):
+    local_dir = LOCAL_INDEX_DIR / subdir
+    if not local_dir.is_dir():
+        print(f"[shards] {name}: local dir missing ({local_dir}) -> GCS fallback", flush=True)
+        return
+    needed = {f_name for locs in index.posting_locs.values() for f_name, _ in locs}
+    present = sum(1 for f_name in needed if (local_dir / f_name).is_file())
+    print(f"[shards] {name}: local={present}/{len(needed)} bin files in {local_dir}", flush=True)
+
 
 def read_posting_smart(index: InvertedIndex, subdir: str, word: str):
-    local_subdir = LOCAL_INDEX_DIR / subdir
     locs = index.posting_locs.get(word)
-    if local_subdir.is_dir() and locs:
+    if not locs:
+        return []
+    if _has_local_subdir(subdir):
+        local_subdir = LOCAL_INDEX_DIR / subdir
         if all((local_subdir / f_name).is_file() for f_name, _ in locs):
             return index.read_a_posting_list(local_subdir, word, bucket_name=None)
     if GCS_BUCKET:
@@ -164,6 +191,10 @@ anchor_index = read_index_smart("anchor", "index")
 _log_mem("anchor_index", t_boot)
 body_index = read_index_smart("body", "index")
 _log_mem("body_index", t_boot)
+
+_log_local_shard_status("title", "title", title_index)
+_log_local_shard_status("anchor", "anchor", anchor_index)
+_log_local_shard_status("body", "body", body_index)
 
 if GCS_BUCKET or (INDEX_DIR / "body_metadata.pkl").exists():
     metadata = load_pickle_smart("body_metadata.pkl")
@@ -232,58 +263,109 @@ def _ensure_pageviews():
     return _PAGEVIEWS
 
 
-def binary_rank(query, read_posting_list, k=None):
+def binary_rank(query, read_posting_list, k=None, tokens=None, df_map=None):
+    terms = set(tokens if tokens is not None else tokenize(query))
     scores: dict[int, int] = {}
-    for token in set(tokenize(query)):
+    scores_get = scores.get
+    for token in terms:
+        if df_map and df_map.get(token, 0) <= 0:
+            continue
         for doc_id, _tf in read_posting_list(token):
-            scores[doc_id] = scores.get(doc_id, 0) + 1
+            scores[doc_id] = scores_get(doc_id, 0) + 1
     key = lambda doc_id: (-scores[doc_id], doc_id)
     return sorted(scores, key=key) if k is None else nsmallest(k, scores, key=key)
 
 
-def cosine_rank(query, read_posting_list, df, doc_norms_map, total_docs, k=100):
-    query_counts = Counter(tokenize(query))
+def cosine_rank(
+    query,
+    read_posting_list,
+    df,
+    doc_norms_map,
+    total_docs,
+    k=100,
+    tokens=None,
+    high_df_ratio=None,
+):
+    query_counts = Counter(tokens if tokens is not None else tokenize(query))
+    if not query_counts:
+        return []
+
+    df_get = df.get
+    active_terms = [(w, qtf, df_get(w, 0)) for w, qtf in query_counts.items()]
+    active_terms = [(w, qtf, df_w) for w, qtf, df_w in active_terms if df_w > 0]
+    if not active_terms:
+        return []
+
+    if high_df_ratio is not None and len(active_terms) > 1:
+        threshold = high_df_ratio * total_docs
+        rare_terms = [item for item in active_terms if item[2] <= threshold]
+        if rare_terms:
+            active_terms = rare_terms
+
     scores: dict[int, float] = {}
+    scores_get = scores.get
     query_norm_sq = 0.0
 
-    for word, qtf in query_counts.items():
-        df_w = df.get(word, 0)
-        if df_w <= 0:
-            continue
+    for word, qtf, df_w in active_terms:
         idf = log2(total_docs / df_w)
         query_weight = qtf * idf
-        if query_weight == 0:
+        if query_weight == 0.0:
             continue
         query_norm_sq += query_weight * query_weight
+        scale = query_weight * idf
         for doc_id, tf in read_posting_list(word):
-            scores[doc_id] = scores.get(doc_id, 0.0) + query_weight * (tf * idf)
+            if tf <= 0:
+                continue
+            scores[doc_id] = scores_get(doc_id, 0.0) + scale * tf
 
     query_norm = sqrt(query_norm_sq)
     if query_norm == 0.0:
         return []
 
-    normed = [
-        (doc_id, score / (query_norm * doc_norms_map[doc_id]))
-        for doc_id, score in scores.items()
-        if doc_norms_map.get(doc_id, 0) > 0
-    ]
+    norms_get = doc_norms_map.get
+    denom_scale = 1.0 / query_norm
+    normed = []
+    for doc_id, score in scores.items():
+        norm = norms_get(doc_id, 0.0)
+        if norm > 0.0:
+            normed.append((doc_id, score * denom_scale / norm))
     return nsmallest(k, normed, key=lambda x: (-x[1], x[0]))
 
 
 def combined_rank(query):
-    title_ids = binary_rank(query, lambda w: read_posting_smart(title_index, "title", w), k=1000)
+    tokens = tokenize(query)
+    title_ids = binary_rank(
+        query,
+        lambda w: read_posting_smart(title_index, "title", w),
+        k=250,
+        tokens=tokens,
+        df_map=getattr(title_index, "df", None),
+    )
     body_ids = [
         doc_id for doc_id, _ in cosine_rank(
-            query, lambda w: read_posting_smart(body_index, "body", w),
-            body_index.df, doc_norms, N, k=1000,
+            query,
+            lambda w: read_posting_smart(body_index, "body", w),
+            body_index.df,
+            doc_norms,
+            N,
+            k=400,
+            tokens=tokens,
+            high_df_ratio=BODY_HIGH_DF_RATIO,
         )
     ]
-    anchor_ids = binary_rank(query, lambda w: read_posting_smart(anchor_index, "anchor", w), k=1000)
+    anchor_ids = binary_rank(
+        query,
+        lambda w: read_posting_smart(anchor_index, "anchor", w),
+        k=250,
+        tokens=tokens,
+        df_map=getattr(anchor_index, "df", None),
+    )
     scores: dict[int, float] = {}
+    scores_get = scores.get
     for ranking, weight in ((title_ids, 0.4), (body_ids, 0.4), (anchor_ids, 0.2)):
         for rank, doc_id in enumerate(ranking, start=1):
-            scores[doc_id] = scores.get(doc_id, 0.0) + weight / (60 + rank)
-    return sorted(scores, key=lambda doc_id: (-scores[doc_id], doc_id))[:100]
+            scores[doc_id] = scores_get(doc_id, 0.0) + weight / (60 + rank)
+    return nsmallest(100, scores, key=lambda doc_id: (-scores[doc_id], doc_id))
 
 
 app = Flask(__name__)

@@ -1,0 +1,79 @@
+IR FINAL PROJECT - GCP RESTORE & STARTUP RUNBOOK (NO RESULT CACHING)
+Target testing window: Jan 6, 2027 12:00 (noon) - Jan 8, 2027 12:00 (noon)
+Recommended bring-up: Jan 5, 2027
+
+0. CHECK STATIC IP & FIREWALL (RUN LOCALLY)
+PROJECT=ir-assignment-3-516412
+ZONE=us-central1-c
+BUCKET=assiment3-2027-final-indexes
+
+gcloud compute addresses list --project="$PROJECT"
+gcloud compute firewall-rules list --project="$PROJECT" --filter="allowed[].ports:8080"
+
+1. CREATE instance-1 (RUN LOCALLY)
+Adjust --machine-type, --boot-disk-size, --address, or startup-script path to match
+your run_frontend_in_gcp.sh / startup_script_gcp.sh setup.
+
+gcloud compute instances create instance-1 \
+  --project="$PROJECT" \
+  --zone="$ZONE" \
+  --machine-type=e2-standard-4 \
+  --image-family=ubuntu-2204-lts \
+  --image-project=ubuntu-os-cloud \
+  --boot-disk-size=100GB \
+  --scopes=cloud-platform \
+  --tags=http-server \
+  --metadata-from-file=startup-script=/path/to/startup_script_gcp.sh
+
+# Optional: if you have a reserved static IP named search-ip, add:
+#   --address=search-ip
+
+2. COPY CODE TO instance-1 (RUN LOCALLY)
+gcloud compute scp \
+  ~/search_frontend.py \
+  ~/inverted_index_gcp.py \
+  instance-1:~ \
+  --zone="$ZONE" \
+  --project="$PROJECT"
+
+3. SSH INTO instance-1 & RESTORE INDEXES / VENV
+gcloud compute ssh instance-1 --zone="$ZONE" --project="$PROJECT"
+
+# Inside instance-1:
+mkdir -p ~/indexes
+gsutil -m cp -r \
+  gs://assiment3-2027-final-indexes/title \
+  gs://assiment3-2027-final-indexes/anchor \
+  gs://assiment3-2027-final-indexes/body \
+  ~/indexes/
+gsutil cp \
+  gs://assiment3-2027-final-indexes/body_metadata.pkl \
+  gs://assiment3-2027-final-indexes/titles.pkl \
+  ~/indexes/
+
+# If venv needs packages:
+~/venv/bin/python -m pip install -q flask google-cloud-storage
+
+4. START THE FRONTEND (INSIDE instance-1, NO RESULT CACHING)
+pkill -f "search_frontend.py" || true
+ulimit -n 65536
+env \
+  IR_INDEX_DIR=/home/zinovy/indexes \
+  IR_LOCAL_INDEX_DIR=/home/zinovy/indexes \
+  IR_GCS_BUCKET=assiment3-2027-final-indexes \
+  IR_BODY_HIGH_DF_RATIO=0.35 \
+  nohup ~/venv/bin/python -u ~/search_frontend.py > ~/frontend.log 2>&1 &
+
+tail -n 40 ~/frontend.log
+
+5. VERIFY PUBLIC URL (RUN LOCALLY)
+PUBLIC_IP=$(gcloud compute instances describe instance-1 \
+  --zone="$ZONE" \
+  --project="$PROJECT" \
+  --format='get(networkInterfaces[0].accessConfigs[0].natIP)')
+echo "http://${PUBLIC_IP}:8080"
+curl -sS "http://${PUBLIC_IP}:8080/search?query=wikipedia" | head -c 300 && echo ""
+
+6. FINAL SUBMISSION CHECKS
+- Confirm Moodle has the current http://<PUBLIC_IP>:8080 URL before Jan 6 12:00.
+- Confirm gs://assiment3-2027-final-indexes is still publicly readable.

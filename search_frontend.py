@@ -96,8 +96,10 @@ STOPWORDS = load_stopwords()
 
 
 def tokenize(text):
-    tokens = [m.group() for m in RE_WORD.finditer(text.lower())]
-    return [tok for tok in tokens if tok not in STOPWORDS]
+    raw = [m.group() for m in RE_WORD.finditer(text.lower())]
+    filtered = [tok for tok in raw if tok not in STOPWORDS]
+    # Keep raw tokens on queries like "the who" so we don't return empty results.
+    return filtered or raw
 
 
 def load_index(subdir, name="index"):
@@ -201,6 +203,7 @@ def titles_for_ids(doc_ids):
 
 
 def binary_rank(query, subdir, index, k=None, tokens=None):
+    # Term-overlap count (ignores TF), used for title and anchor matching.
     terms = set(tokens if tokens is not None else tokenize(query))
     df_map = getattr(index, "df", None)
     scores = {}
@@ -209,6 +212,8 @@ def binary_rank(query, subdir, index, k=None, tokens=None):
             continue
         for doc_id, _tf in read_posting(index, subdir, term):
             scores[doc_id] = scores.get(doc_id, 0) + 1
+
+    # Tie-break by doc_id so results stay deterministic across runs.
     order_key = lambda doc_id: (-scores[doc_id], doc_id)
     if k is None:
         return sorted(scores, key=order_key)
@@ -219,15 +224,19 @@ def cosine_rank(query, subdir, index, norms, total_docs, k=100, tokens=None, hig
     counts = Counter(tokens if tokens is not None else tokenize(query))
     if not counts:
         return []
+
     terms = [(w, tf, index.df.get(w, 0)) for w, tf in counts.items()]
     terms = [(w, tf, df_w) for w, tf, df_w in terms if df_w > 0]
     if not terms:
         return []
+
+    # Skip super-common terms (>35% of docs) when the query has other words, keeps latency down.
     if high_df_ratio is not None and len(terms) > 1:
         cutoff = high_df_ratio * total_docs
         rare = [item for item in terms if item[2] <= cutoff]
         if rare:
             terms = rare
+
     dot_scores = {}
     query_norm_sq = 0.0
     for term, q_tf, df_w in terms:
@@ -236,13 +245,16 @@ def cosine_rank(query, subdir, index, norms, total_docs, k=100, tokens=None, hig
         if q_weight == 0.0:
             continue
         query_norm_sq += q_weight * q_weight
+        # Kept as-is from the tuned build: multiplies by idf again on top of query_weight.
         weight = q_weight * idf
         for doc_id, tf in read_posting(index, subdir, term):
             if tf > 0:
                 dot_scores[doc_id] = dot_scores.get(doc_id, 0.0) + weight * tf
+
     query_norm = sqrt(query_norm_sq)
     if query_norm == 0.0:
         return []
+
     ranked = []
     for doc_id, score in dot_scores.items():
         doc_norm = norms.get(doc_id, 0.0)
@@ -253,18 +265,23 @@ def cosine_rank(query, subdir, index, norms, total_docs, k=100, tokens=None, hig
 
 def combined_rank(query):
     tokens = tokenize(query)
+    # Pull wider candidate pools per channel before fusing so RRF has enough overlap.
     title_ids = binary_rank(query, "title", title_index, k=250, tokens=tokens)
     body_ids = [
-        doc_id for doc_id, _ in cosine_rank(
+        doc_id
+        for doc_id, _ in cosine_rank(
             query, "body", body_index, doc_norms, N,
             k=400, tokens=tokens, high_df_ratio=BODY_HIGH_DF_RATIO,
         )
     ]
     anchor_ids = binary_rank(query, "anchor", anchor_index, k=250, tokens=tokens)
+
+    # Weighted RRF (k=60) from our dev tuning: 0.4 title, 0.4 body, 0.2 anchor.
     rrf = {}
     for ranking, weight in ((title_ids, 0.4), (body_ids, 0.4), (anchor_ids, 0.2)):
         for rank, doc_id in enumerate(ranking, start=1):
             rrf[doc_id] = rrf.get(doc_id, 0.0) + weight / (60 + rank)
+
     return nsmallest(100, rrf, key=lambda doc_id: (-rrf[doc_id], doc_id))
 
 
@@ -313,6 +330,7 @@ def parse_wiki_ids(payload):
         try:
             ids.append(int(item))
         except (TypeError, ValueError):
+            # Keep positional alignment with the request list on malformed IDs.
             ids.append(-1)
     return ids
 
